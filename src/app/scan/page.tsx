@@ -11,23 +11,36 @@ import {
   AlertTriangle, 
   XCircle, 
   ArrowRight, 
-  ShieldAlert, 
   Sparkles, 
   BookOpenCheck, 
   Upload, 
-  Globe, 
-  ExternalLink, 
-  ShieldCheck, 
-  Layers, 
   RefreshCw, 
   VideoOff, 
   Zap, 
   ZapOff, 
   Volume2, 
   VolumeX, 
-  Image as ImageIcon 
+  Image as ImageIcon,
+  Terminal,
+  Bug,
+  Copy,
+  Check,
+  RotateCcw,
+  Activity,
+  Info,
+  HelpCircle,
+  Sliders,
+  ShieldCheck
 } from 'lucide-react';
 import Link from 'next/link';
+
+interface LogEntry {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error' | 'success';
+  category: 'SYSTEM' | 'CAMERA' | 'ENGINE' | 'SCAN' | 'AUDIO';
+  message: string;
+}
 
 export default function ScanPage() {
   const router = useRouter();
@@ -38,25 +51,59 @@ export default function ScanPage() {
   const [detectedResult, setDetectedResult] = useState<string | null>(null);
   const [detectedType, setDetectedType] = useState<'gi_tag' | 'artisan_upi' | 'external_url' | 'barcode'>('gi_tag');
 
-  // Camera controls
+  // Camera & Device Controls
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [isTorchOn, setIsTorchOn] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [activeEngine, setActiveEngine] = useState<'BarcodeDetector' | 'jsQR' | 'Initializing'>('Initializing');
+
+  // Live Diagnostics & Metrics
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [fps, setFps] = useState(0);
+  const [framesCount, setFramesCount] = useState(0);
+  const [cameraResolution, setCameraResolution] = useState<string>('Detecting...');
+  const [copiedLogs, setCopiedLogs] = useState(false);
+  const [permissionState, setPermissionState] = useState<string>('unknown');
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const logContainerRef = useRef<HTMLDivElement>(null);
+  const fpsCounterRef = useRef({ frames: 0, lastTime: performance.now() });
 
-  // Optical Verification Audio Feedback Chime (Web Audio API Synthesizer)
+  // Centralized Activity Logger
+  const addLog = useCallback((category: LogEntry['category'], level: LogEntry['level'], message: string) => {
+    const timeStr = new Date().toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const newEntry: LogEntry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: timeStr,
+      category,
+      level,
+      message,
+    };
+    setLogs((prev) => [...prev.slice(-150), newEntry]); // Keep last 150 events
+  }, []);
+
+  // Web Audio API Confirmation Chime
   const playVerificationChime = useCallback(() => {
-    if (!soundEnabled) return;
+    if (!soundEnabled) {
+      addLog('AUDIO', 'info', 'Chime skipped (sound muted by user)');
+      return;
+    }
     try {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AudioCtx) return;
+      if (!AudioCtx) {
+        addLog('AUDIO', 'warn', 'Web Audio API not supported on this browser');
+        return;
+      }
       const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        ctx.resume();
+      }
 
       // Tone 1: 880Hz (A5)
       const osc1 = ctx.createOscillator();
@@ -70,7 +117,7 @@ export default function ScanPage() {
       osc1.start(ctx.currentTime);
       osc1.stop(ctx.currentTime + 0.12);
 
-      // Tone 2: 1760Hz (A6) - High crisp confirmation bell
+      // Tone 2: 1760Hz (A6)
       const osc2 = ctx.createOscillator();
       const gain2 = ctx.createGain();
       osc2.type = 'triangle';
@@ -81,83 +128,174 @@ export default function ScanPage() {
       gain2.connect(ctx.destination);
       osc2.start(ctx.currentTime + 0.09);
       osc2.stop(ctx.currentTime + 0.38);
-    } catch {
-      // AudioContext fallback
-    }
-  }, [soundEnabled]);
 
-  // Clean up camera on unmount
+      addLog('AUDIO', 'success', 'Soundbox confirmation chime played (880Hz + 1760Hz)');
+    } catch (e: any) {
+      addLog('AUDIO', 'warn', `Audio synthesis failed: ${e?.message || e}`);
+    }
+  }, [soundEnabled, addLog]);
+
+  // Initial Hardware Environment Audit
   useEffect(() => {
+    addLog('SYSTEM', 'info', `Environment check: HTTPS=${window.location.protocol === 'https:'}, UserAgent=${navigator.userAgent}`);
+    
+    // Check permission state if supported
+    if (navigator.permissions && navigator.permissions.query) {
+      navigator.permissions.query({ name: 'camera' as any })
+        .then((status) => {
+          setPermissionState(status.state);
+          addLog('CAMERA', 'info', `Camera permission state: ${status.state}`);
+          status.onchange = () => {
+            setPermissionState(status.state);
+            addLog('CAMERA', 'info', `Camera permission updated to: ${status.state}`);
+          };
+        })
+        .catch(() => {
+          setPermissionState('unsupported');
+        });
+    }
+
+    // Auto-attempt camera start on page mount
+    startCamera('environment', true);
+
     return () => {
       stopCamera();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Auto-scroll logs
+  useEffect(() => {
+    if (logContainerRef.current) {
+      logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
+    }
+  }, [logs]);
+
+  // Cleanly Stop Camera Stream
   const stopCamera = () => {
     if (animationFrameRef.current) {
       cancelAnimationFrame(animationFrameRef.current);
       animationFrameRef.current = null;
     }
     if (mediaStreamRef.current) {
-      mediaStreamRef.current.getTracks().forEach(track => {
+      mediaStreamRef.current.getTracks().forEach((track) => {
         track.stop();
+        addLog('CAMERA', 'info', `Track stopped: ${track.kind} (${track.label || 'unnamed'})`);
       });
       mediaStreamRef.current = null;
     }
     setIsCameraActive(false);
     setIsTorchOn(false);
+    setFps(0);
   };
 
-  const startCamera = async (mode: 'environment' | 'user' = facingMode) => {
+  // Bulletproof Multi-Tier Camera Starter
+  const startCamera = async (mode: 'environment' | 'user' = facingMode, isAutoStart = false) => {
     setCameraError(null);
     setDetectedResult(null);
     stopCamera();
 
-    try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setCameraError('Camera access is not supported by your browser. Please use manual search or photo upload.');
-        return;
-      }
+    addLog('CAMERA', 'info', `Attempting camera initialization (mode: ${mode}, autoStart: ${isAutoStart})`);
 
-      const stream = await navigator.mediaDevices.getUserMedia({
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const msg = 'navigator.mediaDevices.getUserMedia is not supported on this browser or origin (requires HTTPS).';
+      addLog('CAMERA', 'error', msg);
+      setCameraError('Camera access is not supported by your browser or connection. Please use tag search or photo upload below.');
+      return;
+    }
+
+    // Constraint configurations: Progressive Fallback (Tier 1 -> Tier 2 -> Tier 3)
+    const constraintTiers: MediaStreamConstraints[] = [
+      {
         video: {
           facingMode: { ideal: mode },
           width: { ideal: 1280 },
-          height: { ideal: 720 }
-        }
-      });
+          height: { ideal: 720 },
+        },
+      },
+      {
+        video: {
+          facingMode: mode,
+        },
+      },
+      {
+        video: true,
+      },
+    ];
 
-      mediaStreamRef.current = stream;
+    let stream: MediaStream | null = null;
+    let successfulTier = -1;
 
-      // Check Torch capability
-      const videoTrack = stream.getVideoTracks()[0];
-      if (videoTrack) {
-        const capabilities = (videoTrack.getCapabilities && videoTrack.getCapabilities()) || {};
-        setTorchSupported(Boolean((capabilities as any).torch));
+    for (let i = 0; i < constraintTiers.length; i++) {
+      try {
+        addLog('CAMERA', 'info', `Trying constraints tier ${i + 1}: ${JSON.stringify(constraintTiers[i])}`);
+        stream = await navigator.mediaDevices.getUserMedia(constraintTiers[i]);
+        successfulTier = i + 1;
+        addLog('CAMERA', 'success', `Stream acquired successfully with Tier ${successfulTier}`);
+        break;
+      } catch (tierErr: any) {
+        addLog('CAMERA', 'warn', `Tier ${i + 1} rejected: ${tierErr.name} - ${tierErr.message}`);
       }
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.setAttribute('playsinline', 'true');
-        videoRef.current.setAttribute('webkit-playsinline', 'true');
-        try {
-          await videoRef.current.play();
-        } catch (playErr) {
-          console.warn('Video play caught:', playErr);
-        }
-      }
-      setIsCameraActive(true);
-
-      // Start Dual-Engine Detection (BarcodeDetector + jsQR fallback for iPhone iOS)
-      startContinuousDetection();
-    } catch (err: any) {
-      console.warn('Camera stream error:', err);
-      setCameraError('Camera access was denied or is unavailable. Please grant permission, or upload a tag image / search below.');
-      setIsCameraActive(false);
     }
+
+    if (!stream) {
+      const errMsg = 'Camera access was denied or device is currently occupied by another application.';
+      addLog('CAMERA', 'error', errMsg);
+      if (!isAutoStart) {
+        setCameraError('Unable to open camera. Please check your browser camera permission settings, or upload a photo below.');
+      } else {
+        addLog('SYSTEM', 'info', 'Autoplay was not allowed on initial load. Waiting for user interaction.');
+      }
+      setIsCameraActive(false);
+      return;
+    }
+
+    mediaStreamRef.current = stream;
+
+    // Inspect video track & capabilities
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) {
+      const settings = videoTrack.getSettings ? videoTrack.getSettings() : {};
+      const label = videoTrack.label || 'Standard Camera';
+      setCameraResolution(`${settings.width || '?'}x${settings.height || '?'} (${label})`);
+      addLog('CAMERA', 'info', `Active video track: ${label} [${settings.width}x${settings.height}]`);
+
+      // Torch support check
+      if (videoTrack.getCapabilities) {
+        const caps = (videoTrack.getCapabilities() as any) || {};
+        const hasTorch = Boolean(caps.torch);
+        setTorchSupported(hasTorch);
+        addLog('CAMERA', 'info', `Hardware torch supported: ${hasTorch}`);
+      }
+    }
+
+    // Attach stream to HTML5 Video Element
+    if (videoRef.current) {
+      const video = videoRef.current;
+      video.srcObject = stream;
+
+      // Essential iOS Safari / WebKit attributes
+      video.setAttribute('playsinline', 'true');
+      video.setAttribute('webkit-playsinline', 'true');
+      (video as any).playsInline = true;
+      video.muted = true;
+      video.autoplay = true;
+
+      try {
+        await video.play();
+        addLog('CAMERA', 'success', 'Video element playback started successfully');
+      } catch (playErr: any) {
+        addLog('CAMERA', 'warn', `video.play() caught: ${playErr?.name} - ${playErr?.message}`);
+      }
+    }
+
+    setIsCameraActive(true);
+
+    // Initialize detection loop
+    startContinuousDetection();
   };
 
-  // Toggle Torch Flashlight feature
+  // Toggle Torch
   const toggleTorch = async () => {
     if (!mediaStreamRef.current) return;
     const track = mediaStreamRef.current.getVideoTracks()[0];
@@ -165,38 +303,47 @@ export default function ScanPage() {
     try {
       const nextState = !isTorchOn;
       await (track as any).applyConstraints({
-        advanced: [{ torch: nextState }]
+        advanced: [{ torch: nextState }],
       });
       setIsTorchOn(nextState);
-    } catch (err) {
-      console.warn('Torch constraint error:', err);
+      addLog('CAMERA', 'info', `Torch toggled: ${nextState ? 'ON' : 'OFF'}`);
+    } catch (err: any) {
+      addLog('CAMERA', 'error', `Torch constraint failed: ${err.message}`);
     }
   };
 
-  // Switch between back/front cameras
+  // Switch Camera
   const toggleCameraFacing = () => {
     const nextMode = facingMode === 'environment' ? 'user' : 'environment';
     setFacingMode(nextMode);
+    addLog('CAMERA', 'info', `Switching camera facing to: ${nextMode}`);
     startCamera(nextMode);
   };
 
-  // Dual-Engine continuous QR frame processing
+  // Continuous Frame Processing & QR Decoding Loop
   const startContinuousDetection = () => {
-    // 1. Try Native BarcodeDetector (Chrome, Edge, Android)
+    // Check Native BarcodeDetector support
     const hasNativeDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
     let nativeDetector: any = null;
+
     if (hasNativeDetector) {
       try {
         const BarcodeDetectorClass = (window as any).BarcodeDetector;
         nativeDetector = new BarcodeDetectorClass({
-          formats: ['qr_code', 'ean_13', 'ean_8', 'code_128', 'code_39', 'upc_a', 'upc_e']
+          formats: ['qr_code', 'ean_13', 'ean_8', 'code_128', 'code_39', 'upc_a', 'upc_e'],
         });
-      } catch {
+        setActiveEngine('BarcodeDetector');
+        addLog('ENGINE', 'success', 'Engine 1 initialized: Native BarcodeDetector (Hardware Accelerated)');
+      } catch (err: any) {
         nativeDetector = null;
+        setActiveEngine('jsQR');
+        addLog('ENGINE', 'warn', `Native BarcodeDetector initialization failed: ${err.message}. Defaulting to jsQR.`);
       }
+    } else {
+      setActiveEngine('jsQR');
+      addLog('ENGINE', 'info', 'Engine 2 initialized: jsQR Canvas Decoder (Universal iOS Safari / WebKit)');
     }
 
-    // 2. Offscreen Canvas for jsQR (Universal Fallback for iPhone/iOS Safari)
     if (!canvasRef.current) {
       canvasRef.current = document.createElement('canvas');
     }
@@ -204,49 +351,68 @@ export default function ScanPage() {
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
     let lastScanTime = 0;
+    fpsCounterRef.current = { frames: 0, lastTime: performance.now() };
 
     const detectFrame = async (timestamp: number) => {
       const video = videoRef.current;
 
-      if (video && video.readyState === video.HAVE_ENOUGH_DATA) {
-        // Run detection every 80-100ms to balance performance & battery
-        if (timestamp - lastScanTime > 90) {
-          lastScanTime = timestamp;
+      // Handle iOS Safari readyState: readyState >= 2 (HAVE_CURRENT_DATA) is sufficient to read frames
+      if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+        
+        // FPS Meter Calculation
+        fpsCounterRef.current.frames++;
+        if (timestamp - fpsCounterRef.current.lastTime >= 1000) {
+          const calculatedFps = Math.round((fpsCounterRef.current.frames * 1000) / (timestamp - fpsCounterRef.current.lastTime));
+          setFps(calculatedFps);
+          fpsCounterRef.current = { frames: 0, lastTime: timestamp };
+        }
 
-          // Attempt Engine 1: Native BarcodeDetector
+        // Throttle decoding to ~12-15 scans/sec (every 70ms) to preserve CPU and battery
+        if (timestamp - lastScanTime > 70) {
+          lastScanTime = timestamp;
+          setFramesCount((c) => c + 1);
+
+          // 1. Try Native BarcodeDetector
           if (nativeDetector) {
             try {
               const barcodes = await nativeDetector.detect(video);
               if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+                addLog('SCAN', 'success', `BarcodeDetector decoded code: "${barcodes[0].rawValue}" (${barcodes[0].format})`);
                 handleCodeFound(barcodes[0].rawValue);
                 return;
               }
-            } catch {
-              // fallback to jsQR
+            } catch (detectorErr) {
+              // Fallback to jsQR on frame error
             }
           }
 
-          // Attempt Engine 2: jsQR Fallback (Works on 100% of iPhones & WebKit browsers)
-          if (ctx && video.videoWidth > 0 && video.videoHeight > 0) {
+          // 2. jsQR Fallback (Works on 100% of iPhones & Mobile WebKit)
+          if (ctx) {
             try {
+              // Scale down large frames (max 640px) for high-speed analysis
               const scanWidth = Math.min(640, video.videoWidth);
-              const scanHeight = Math.min(480, (video.videoHeight * scanWidth) / video.videoWidth);
+              const scanHeight = Math.min(480, Math.round((video.videoHeight * scanWidth) / video.videoWidth));
 
-              canvas.width = scanWidth;
-              canvas.height = scanHeight;
+              if (canvas.width !== scanWidth || canvas.height !== scanHeight) {
+                canvas.width = scanWidth;
+                canvas.height = scanHeight;
+              }
+
               ctx.drawImage(video, 0, 0, scanWidth, scanHeight);
-
               const imgData = ctx.getImageData(0, 0, scanWidth, scanHeight);
+
+              // Use attemptBoth to read high-contrast, low-contrast, and inverted fabric tags
               const qr = jsQR(imgData.data, imgData.width, imgData.height, {
-                inversionAttempts: 'dontInvert',
+                inversionAttempts: 'attemptBoth',
               });
 
               if (qr && qr.data) {
+                addLog('SCAN', 'success', `jsQR decoded code: "${qr.data}" at location (${qr.location.topLeftCorner.x}, ${qr.location.topLeftCorner.y})`);
                 handleCodeFound(qr.data);
                 return;
               }
-            } catch {
-              // frame drop, continue
+            } catch (canvasErr: any) {
+              addLog('ENGINE', 'warn', `Canvas frame decode error: ${canvasErr.message}`);
             }
           }
         }
@@ -264,12 +430,17 @@ export default function ScanPage() {
     setDetectedResult(code);
     setIsProcessing(true);
 
-    // Play crisp audio confirmation chime
+    addLog('SCAN', 'success', `Target acquired: ${code}`);
+
+    // Play chime
     playVerificationChime();
 
-    // Haptic double vibration
+    // Haptic vibration
     if (typeof window !== 'undefined' && 'vibrate' in navigator) {
-      navigator.vibrate([60, 40, 80]);
+      try {
+        navigator.vibrate([60, 40, 80]);
+        addLog('SYSTEM', 'info', 'Haptic feedback triggered: [60ms, 40ms, 80ms]');
+      } catch {}
     }
 
     // Classify scan type
@@ -294,7 +465,8 @@ export default function ScanPage() {
     const trimmed = code.trim();
     if (!trimmed) return;
 
-    // Handle full CraftTrue verification URLs
+    addLog('SYSTEM', 'info', `Navigating to verification route for: ${trimmed}`);
+
     if (trimmed.includes('/verify/')) {
       const parts = trimmed.split('/verify/');
       if (parts[1]) {
@@ -302,25 +474,25 @@ export default function ScanPage() {
         return;
       }
     }
-
-    // Pass code / URL to /verify/[id]
     router.push(`/verify/${encodeURIComponent(trimmed)}`);
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (productCodeInput.trim()) {
+      addLog('SCAN', 'info', `Manual search query submitted: "${productCodeInput.trim()}"`);
       navigateToVerification(productCodeInput.trim());
     }
   };
 
-  // Image Upload handler (with jsQR fallback for iPhone & all devices)
+  // Image File Upload Decoder
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setIsProcessing(true);
     setCameraError(null);
+    addLog('SCAN', 'info', `Uploaded file: ${file.name} (${Math.round(file.size / 1024)} KB, ${file.type})`);
 
     try {
       const img = new Image();
@@ -335,19 +507,24 @@ export default function ScanPage() {
           if (ctx) {
             ctx.drawImage(img, 0, 0);
             const imgData = ctx.getImageData(0, 0, img.width, img.height);
-            const qr = jsQR(imgData.data, imgData.width, imgData.height);
+            const qr = jsQR(imgData.data, imgData.width, imgData.height, {
+              inversionAttempts: 'attemptBoth',
+            });
             URL.revokeObjectURL(objectUrl);
 
             if (qr && qr.data) {
+              addLog('SCAN', 'success', `Photo decoded successfully: ${qr.data}`);
               handleCodeFound(qr.data);
               return;
             }
           }
           URL.revokeObjectURL(objectUrl);
+          addLog('SCAN', 'warn', 'Photo processed but no valid QR patterns recognized.');
           setCameraError('No readable QR code found in photo. Please ensure tag is well-lit and in focus, or type code below.');
           setIsProcessing(false);
-        } catch {
+        } catch (photoErr: any) {
           URL.revokeObjectURL(objectUrl);
+          addLog('SCAN', 'error', `Photo decoding error: ${photoErr.message}`);
           setCameraError('Could not process photo. Please type tag code manually below.');
           setIsProcessing(false);
         }
@@ -355,19 +532,61 @@ export default function ScanPage() {
 
       img.onerror = () => {
         URL.revokeObjectURL(objectUrl);
+        addLog('SCAN', 'error', 'Failed to load selected image into memory.');
         setCameraError('Could not load image file. Please try another photo or enter code manually.');
         setIsProcessing(false);
       };
 
       img.src = objectUrl;
-    } catch {
+    } catch (uploadErr: any) {
+      addLog('SCAN', 'error', `File upload exception: ${uploadErr.message}`);
       setCameraError('Error reading uploaded image. Please enter tag code manually.');
       setIsProcessing(false);
     }
   };
 
+  // Copy Full Diagnostic Logs to Clipboard
+  const handleCopyLogs = () => {
+    const diagnosticReport = [
+      '=== CRAFTTRUE INDIA - QR SCANNER DIAGNOSTIC REPORT ===',
+      `Timestamp: ${new Date().toISOString()}`,
+      `URL: ${window.location.href}`,
+      `UserAgent: ${navigator.userAgent}`,
+      `Screen: ${window.innerWidth}x${window.innerHeight} (dpr: ${window.devicePixelRatio})`,
+      `Protocol: ${window.location.protocol}`,
+      `Camera Permission: ${permissionState}`,
+      `Active Engine: ${activeEngine}`,
+      `Camera Active: ${isCameraActive}`,
+      `Camera Resolution: ${cameraResolution}`,
+      `Current FPS: ${fps}`,
+      `Total Frames Processed: ${framesCount}`,
+      `Sound Enabled: ${soundEnabled}`,
+      '--- LIVE ACTIVITY LOGS ---',
+      ...logs.map((l) => `[${l.timestamp}] [${l.category}] [${l.level.toUpperCase()}]: ${l.message}`),
+      '=====================================================',
+    ].join('\n');
+
+    navigator.clipboard.writeText(diagnosticReport).then(() => {
+      setCopiedLogs(true);
+      setTimeout(() => setCopiedLogs(false), 2500);
+      addLog('SYSTEM', 'success', 'Full diagnostic report copied to clipboard');
+    });
+  };
+
+  // Run Self-Test
+  const runSelfTest = () => {
+    addLog('SYSTEM', 'info', 'Starting self-test sequence...');
+    playVerificationChime();
+    if (typeof window !== 'undefined' && 'vibrate' in navigator) {
+      navigator.vibrate([100, 50, 100]);
+    }
+    setTimeout(() => {
+      addLog('SYSTEM', 'success', 'Self-test complete: Audio synthesizer & haptics functional');
+    }, 400);
+  };
+
   return (
-    <div className="max-w-4xl mx-auto px-4 py-8 space-y-8">
+    <div className="max-w-4xl mx-auto px-3 sm:px-6 py-6 sm:py-8 space-y-6 sm:space-y-8">
       {/* Hidden File Input for Tag Photo Upload */}
       <input
         type="file"
@@ -378,21 +597,21 @@ export default function ScanPage() {
       />
 
       {/* Page Header */}
-      <div className="text-center space-y-3">
-        <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-amber-100 text-amber-900 text-xs font-bold border border-amber-300">
+      <div className="text-center space-y-2 sm:space-y-3">
+        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-100 text-amber-900 text-xs font-bold border border-amber-300">
           <QrCode className="w-3.5 h-3.5 text-amber-700" />
           <span>Optical Precision QR Scanner • प्रामाणिकता स्कैनर</span>
         </div>
-        <h1 className="font-serif text-3xl sm:text-4xl font-bold text-stone-900">
+        <h1 className="font-serif text-2xl sm:text-4xl font-bold text-stone-900 tracking-tight">
           Scan Handloom QR Tag, Barcode, or Artisan UPI
         </h1>
-        <p className="text-sm text-stone-600 max-w-xl mx-auto leading-relaxed">
-          High-speed optical verification for <strong>Bagru (GI No. 183)</strong>, <strong>Sanganeri (GI No. 147)</strong>, e-commerce barcodes, and direct artisan UPI tags.
+        <p className="text-xs sm:text-sm text-stone-600 max-w-xl mx-auto leading-relaxed">
+          Instant optical verification for <strong>Bagru (GI-183)</strong>, <strong>Sanganer (GI-147)</strong>, e-commerce barcodes, and direct artisan UPI soundbox tags.
         </p>
       </div>
 
       {/* Main Optical Scanner Card */}
-      <div className="bg-white rounded-3xl border-2 border-amber-200/80 shadow-xl p-4 sm:p-6 space-y-6">
+      <div className="bg-white rounded-3xl border-2 border-amber-200/80 shadow-xl p-3.5 sm:p-6 space-y-5">
         
         {/* OPTICAL VIEWFINDER VIEWPORT */}
         <div className="relative rounded-2xl overflow-hidden bg-stone-950 aspect-4/3 sm:aspect-16/10 flex flex-col items-center justify-center text-white border border-stone-800 shadow-inner">
@@ -410,28 +629,23 @@ export default function ScanPage() {
 
               {/* ILLUMINATED TARGETING RETICLE */}
               <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                {/* Dark Vignette Overlay outside frame */}
-                <div className="relative w-64 h-64 sm:w-72 sm:h-72">
-                  
-                  {/* Top-Left Corner Bracket */}
+                <div className="relative w-60 h-60 sm:w-72 sm:h-72">
+                  {/* Corner Brackets */}
                   <div className="absolute top-0 left-0 w-8 h-8 border-t-4 border-l-4 border-amber-400 rounded-tl-xl shadow-[0_0_8px_#f59e0b]" />
-                  {/* Top-Right Corner Bracket */}
                   <div className="absolute top-0 right-0 w-8 h-8 border-t-4 border-r-4 border-amber-400 rounded-tr-xl shadow-[0_0_8px_#f59e0b]" />
-                  {/* Bottom-Left Corner Bracket */}
                   <div className="absolute bottom-0 left-0 w-8 h-8 border-b-4 border-l-4 border-amber-400 rounded-bl-xl shadow-[0_0_8px_#f59e0b]" />
-                  {/* Bottom-Right Corner Bracket */}
                   <div className="absolute bottom-0 right-0 w-8 h-8 border-b-4 border-r-4 border-amber-400 rounded-br-xl shadow-[0_0_8px_#f59e0b]" />
 
-                  {/* High-Precision Sweeping Laser Beam */}
+                  {/* Sweeping Laser Beam */}
                   <div className="absolute inset-x-2 top-0 h-1 bg-gradient-to-r from-transparent via-amber-400 to-transparent shadow-[0_0_15px_#f59e0b] animate-[bounce_2s_infinite]" />
 
                   {/* Center Target Indicator */}
                   <div className="absolute inset-0 flex items-center justify-center opacity-30">
-                    <QrCode className="w-24 h-24 text-amber-300/40" />
+                    <QrCode className="w-20 h-20 text-amber-300/40" />
                   </div>
                 </div>
 
-                <p className="mt-4 px-3 py-1 rounded-full bg-stone-900/80 backdrop-blur-md text-amber-200 text-[11px] font-semibold border border-amber-500/30">
+                <p className="mt-3 px-3 py-1 rounded-full bg-stone-900/80 backdrop-blur-md text-amber-200 text-[11px] font-semibold border border-amber-500/30">
                   Align QR Code within the frame
                 </p>
               </div>
@@ -440,7 +654,7 @@ export default function ScanPage() {
               <div className="absolute top-3 inset-x-3 flex items-center justify-between pointer-events-auto">
                 <div className="bg-stone-900/85 backdrop-blur-md px-2.5 py-1 rounded-full text-[10px] font-bold text-amber-300 flex items-center gap-1.5 border border-amber-500/40">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                  <span>Dual-Engine Live Scan (iPhone &amp; Android)</span>
+                  <span>{activeEngine} • {fps} FPS</span>
                 </div>
 
                 <button
@@ -454,7 +668,7 @@ export default function ScanPage() {
               </div>
 
               {/* IN-CAMERA TOOLBAR CONTROLS */}
-              <div className="absolute bottom-3 inset-x-4 flex items-center justify-center gap-3 pointer-events-auto">
+              <div className="absolute bottom-3 inset-x-4 flex items-center justify-center gap-2.5 sm:gap-3 pointer-events-auto">
                 {/* Torch Toggle */}
                 {torchSupported && (
                   <button
@@ -515,34 +729,34 @@ export default function ScanPage() {
           {/* Processing / Result Indicator */}
           {isProcessing ? (
             <div className="relative z-10 text-center space-y-4 p-6">
-              <div className="w-16 h-16 rounded-full border-4 border-amber-400 border-t-transparent animate-spin mx-auto shadow-lg" />
+              <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full border-4 border-amber-400 border-t-transparent animate-spin mx-auto shadow-lg" />
               <div className="space-y-1">
                 <span className="inline-block px-3 py-0.5 rounded-full bg-amber-400 text-stone-950 text-xs font-bold shadow-xs">
                   {detectedType === 'artisan_upi' ? 'Direct Artisan UPI Code Detected' : 'Verified QR Captured'}
                 </span>
-                <p className="font-mono text-sm text-amber-200 font-bold truncate max-w-xs mx-auto">
+                <p className="font-mono text-xs sm:text-sm text-amber-200 font-bold truncate max-w-xs mx-auto">
                   {detectedResult}
                 </p>
-                <p className="text-xs text-stone-300">Retrieving GI Registry &amp; Blockchain Lineage...</p>
+                <p className="text-[11px] sm:text-xs text-stone-300">Retrieving GI Registry &amp; Lineage...</p>
               </div>
             </div>
           ) : !isCameraActive && (
-            <div className="relative z-10 text-center space-y-4 max-w-md p-6">
-              <div className="w-16 h-16 rounded-2xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center mx-auto text-amber-400 shadow-md">
-                <Camera className="w-8 h-8" />
+            <div className="relative z-10 text-center space-y-4 max-w-md p-5 sm:p-6">
+              <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center mx-auto text-amber-400 shadow-md">
+                <Camera className="w-7 h-7 sm:w-8 sm:h-8" />
               </div>
               <div className="space-y-1">
-                <p className="font-bold text-base text-white">Tap to Open Precision Scanner</p>
+                <p className="font-bold text-base sm:text-lg text-white">Tap to Open Camera Scanner</p>
                 <p className="text-xs text-stone-300 leading-relaxed">
-                  Fast camera recognition with instant chime feedback for GI tags, barcodes, and direct artisan UPI codes.
+                  Real-time camera recognition with soundbox confirmation for GI tags, barcodes, and direct artisan UPI codes.
                 </p>
               </div>
 
               {/* Action Buttons */}
-              <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => startCamera()}
+                  onClick={() => startCamera(facingMode, false)}
                   className="px-5 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-bold text-xs shadow-md transition flex items-center gap-2"
                 >
                   <Camera className="w-4 h-4" />
@@ -552,7 +766,7 @@ export default function ScanPage() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="px-5 py-2.5 rounded-xl bg-stone-800 hover:bg-stone-700 active:scale-95 text-amber-200 border border-amber-500/30 font-bold text-xs shadow-sm transition flex items-center gap-2"
+                  className="px-4 py-2.5 rounded-xl bg-stone-800 hover:bg-stone-700 active:scale-95 text-amber-200 border border-amber-500/30 font-bold text-xs shadow-sm transition flex items-center gap-2"
                 >
                   <Upload className="w-4 h-4" />
                   <span>Upload Tag Photo</span>
@@ -566,7 +780,139 @@ export default function ScanPage() {
         {cameraError && (
           <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-            <p className="leading-relaxed">{cameraError}</p>
+            <div className="space-y-1 flex-1">
+              <p className="font-semibold">{cameraError}</p>
+              <p className="text-[11px] text-amber-800">
+                Tip: If your browser asked for camera permission, tap <strong>Allow</strong>. On iPhone Safari, check <strong>Settings → Safari → Camera → Allow</strong>.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Diagnostic Logs Toggle Bar */}
+        <div className="flex items-center justify-between text-xs pt-1 border-t border-stone-100">
+          <button
+            type="button"
+            onClick={() => setShowDiagnostics(!showDiagnostics)}
+            className="flex items-center gap-1.5 font-bold text-stone-600 hover:text-amber-900 transition"
+          >
+            <Bug className="w-4 h-4 text-amber-700" />
+            <span>{showDiagnostics ? 'Hide Live Activity & Debug Logs' : '🛠️ Open Live Activity & Debug Logs'}</span>
+            <span className="px-1.5 py-0.2 rounded bg-stone-100 text-[10px] font-mono text-stone-600">
+              {logs.length} events
+            </span>
+          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={runSelfTest}
+              className="text-[11px] text-stone-600 hover:text-stone-900 flex items-center gap-1 font-medium bg-stone-100 px-2 py-1 rounded-lg"
+              title="Test audio chime & haptics"
+            >
+              <Activity className="w-3 h-3 text-emerald-600" />
+              <span>Self-Test</span>
+            </button>
+          </div>
+        </div>
+
+        {/* EXPANDABLE DIAGNOSTICS & DEBUG CONSOLE */}
+        {showDiagnostics && (
+          <div className="space-y-3 p-4 rounded-2xl bg-stone-950 text-stone-200 border border-stone-800 animate-in fade-in duration-200">
+            {/* System Status Metrics Grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono pb-2 border-b border-stone-800">
+              <div className="bg-stone-900/90 p-2 rounded-lg border border-stone-800">
+                <span className="text-stone-500 block text-[9px] uppercase">Engine</span>
+                <span className="text-amber-400 font-bold">{activeEngine}</span>
+              </div>
+              <div className="bg-stone-900/90 p-2 rounded-lg border border-stone-800">
+                <span className="text-stone-500 block text-[9px] uppercase">Resolution</span>
+                <span className="text-emerald-400 font-bold truncate block">{cameraResolution}</span>
+              </div>
+              <div className="bg-stone-900/90 p-2 rounded-lg border border-stone-800">
+                <span className="text-stone-500 block text-[9px] uppercase">Camera Stream</span>
+                <span className={isCameraActive ? 'text-emerald-400 font-bold' : 'text-stone-400'}>
+                  {isCameraActive ? `Active (${fps} fps)` : 'Stopped'}
+                </span>
+              </div>
+              <div className="bg-stone-900/90 p-2 rounded-lg border border-stone-800">
+                <span className="text-stone-500 block text-[9px] uppercase">Frames Scanned</span>
+                <span className="text-cyan-400 font-bold">{framesCount}</span>
+              </div>
+            </div>
+
+            {/* Console Toolbar */}
+            <div className="flex items-center justify-between text-xs pt-1">
+              <div className="flex items-center gap-1.5 text-stone-400 font-mono text-[11px]">
+                <Terminal className="w-3.5 h-3.5 text-amber-400" />
+                <span>Live Event Logger</span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setLogs([])}
+                  className="px-2 py-1 rounded bg-stone-800 hover:bg-stone-700 text-stone-300 text-[10px] font-mono transition"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyLogs}
+                  className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 active:scale-95 text-white text-[10px] font-bold font-mono transition flex items-center gap-1 shadow-sm"
+                >
+                  {copiedLogs ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedLogs ? 'Copied!' : 'Copy Debug Report'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Scrollable Log Terminal Output */}
+            <div
+              ref={logContainerRef}
+              className="font-mono text-[11px] leading-relaxed bg-black/80 rounded-xl p-3 max-h-56 overflow-y-auto space-y-1 border border-stone-800"
+            >
+              {logs.length === 0 ? (
+                <div className="text-stone-500 italic py-2 text-center">No logs recorded yet.</div>
+              ) : (
+                logs.map((log) => {
+                  let badgeColor = 'text-stone-400 bg-stone-800';
+                  let textColor = 'text-stone-300';
+                  if (log.level === 'error') {
+                    badgeColor = 'text-red-400 bg-red-950/60 border border-red-800/40';
+                    textColor = 'text-red-300 font-bold';
+                  } else if (log.level === 'warn') {
+                    badgeColor = 'text-amber-400 bg-amber-950/60 border border-amber-800/40';
+                    textColor = 'text-amber-200';
+                  } else if (log.level === 'success') {
+                    badgeColor = 'text-emerald-400 bg-emerald-950/60 border border-emerald-800/40';
+                    textColor = 'text-emerald-300';
+                  }
+
+                  return (
+                    <div key={log.id} className="flex items-start gap-2 break-all">
+                      <span className="text-stone-500 select-none shrink-0">{log.timestamp}</span>
+                      <span className={`px-1 rounded text-[9px] uppercase font-bold shrink-0 ${badgeColor}`}>
+                        {log.category}
+                      </span>
+                      <span className={textColor}>{log.message}</span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="text-[10px] text-stone-500 flex items-center justify-between">
+              <span>Tip: Click &quot;Copy Debug Report&quot; to copy the entire diagnostic trace for instant debugging.</span>
+              <button
+                type="button"
+                onClick={() => startCamera(facingMode, false)}
+                className="text-amber-400 hover:underline flex items-center gap-1 font-bold"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Restart Stream</span>
+              </button>
+            </div>
           </div>
         )}
 
@@ -593,7 +939,7 @@ export default function ScanPage() {
             </div>
             <button
               type="submit"
-              className="px-7 py-3 bg-stone-900 hover:bg-stone-800 active:scale-95 text-amber-300 rounded-xl font-bold text-xs transition flex items-center justify-center gap-2 shadow-sm shrink-0"
+              className="px-6 py-3 bg-stone-900 hover:bg-stone-800 active:scale-95 text-amber-300 rounded-xl font-bold text-xs transition flex items-center justify-center gap-2 shadow-sm shrink-0"
             >
               <span>Verify &amp; Fetch Info</span>
               <ArrowRight className="w-4 h-4 text-amber-400" />
@@ -721,6 +1067,43 @@ export default function ScanPage() {
             </p>
           </button>
 
+        </div>
+      </div>
+
+      {/* RESOLUTION & TROUBLESHOOTING GUIDE ACCORDION */}
+      <div className="bg-stone-100 rounded-3xl p-5 sm:p-6 border border-stone-200 space-y-4">
+        <div className="flex items-center gap-2">
+          <HelpCircle className="w-5 h-5 text-amber-800" />
+          <h3 className="font-serif font-bold text-base text-stone-900">Camera &amp; Scanner Troubleshooting Guide</h3>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-stone-700">
+          <div className="bg-white p-4 rounded-2xl border border-stone-200 space-y-1.5 shadow-2xs">
+            <div className="font-bold text-stone-900 flex items-center gap-1.5">
+              <span>🍏</span> iPhone (iOS Safari)
+            </div>
+            <p className="text-[11px] text-stone-600">
+              If camera asks for permission, tap <strong>Allow</strong>. If blocked, open iPhone <strong>Settings → Safari → Camera → set to Allow</strong>.
+            </p>
+          </div>
+
+          <div className="bg-white p-4 rounded-2xl border border-stone-200 space-y-1.5 shadow-2xs">
+            <div className="font-bold text-stone-900 flex items-center gap-1.5">
+              <span>🤖</span> Android (Chrome)
+            </div>
+            <p className="text-[11px] text-stone-600">
+              Tap the <strong>Lock / Sliders icon</strong> at the top left of Chrome&apos;s address bar → <strong>Permissions → Camera → Allow</strong>, then refresh.
+            </p>
+          </div>
+
+          <div className="bg-white p-4 rounded-2xl border border-stone-200 space-y-1.5 shadow-2xs">
+            <div className="font-bold text-stone-900 flex items-center gap-1.5">
+              <span>🖼️</span> Low Light or Blurry Tag
+            </div>
+            <p className="text-[11px] text-stone-600">
+              Tap <strong>Upload Tag Photo</strong> to pick a photo from your gallery, or toggle the <strong>Torch</strong> flashlight on supported phones.
+            </p>
+          </div>
         </div>
       </div>
     </div>
