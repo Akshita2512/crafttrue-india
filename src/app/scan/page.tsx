@@ -46,6 +46,7 @@ export default function ScanPage() {
   const router = useRouter();
   const [productCodeInput, setProductCodeInput] = useState('');
   const [isCameraActive, setIsCameraActive] = useState(false);
+  const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [detectedResult, setDetectedResult] = useState<string | null>(null);
@@ -164,6 +165,134 @@ export default function ScanPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Continuous Frame Processing & QR Decoding Loop
+  const startContinuousDetection = useCallback(() => {
+    // Check Native BarcodeDetector support
+    const hasNativeDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
+    let nativeDetector: any = null;
+
+    if (hasNativeDetector) {
+      try {
+        const BarcodeDetectorClass = (window as any).BarcodeDetector;
+        nativeDetector = new BarcodeDetectorClass({
+          formats: ['qr_code', 'ean_13', 'ean_8', 'code_128', 'code_39', 'upc_a', 'upc_e'],
+        });
+        setActiveEngine('BarcodeDetector');
+        addLog('ENGINE', 'success', 'Engine 1 initialized: Native BarcodeDetector (Hardware Accelerated)');
+      } catch (err: any) {
+        nativeDetector = null;
+        setActiveEngine('jsQR');
+        addLog('ENGINE', 'warn', `Native BarcodeDetector initialization failed: ${err.message}. Defaulting to jsQR.`);
+      }
+    } else {
+      setActiveEngine('jsQR');
+      addLog('ENGINE', 'info', 'Engine 2 initialized: jsQR Canvas Decoder (Universal iOS Safari / WebKit)');
+    }
+
+    if (!canvasRef.current) {
+      canvasRef.current = document.createElement('canvas');
+    }
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+    let lastScanTime = 0;
+    fpsCounterRef.current = { frames: 0, lastTime: performance.now() };
+
+    const detectFrame = async (timestamp: number) => {
+      const video = videoRef.current;
+
+      // Ensure video is actively playing frames
+      if (video && !video.paused && !video.ended && video.videoWidth > 0 && video.videoHeight > 0) {
+        
+        // FPS Meter Calculation
+        fpsCounterRef.current.frames++;
+        if (timestamp - fpsCounterRef.current.lastTime >= 1000) {
+          const calculatedFps = Math.round((fpsCounterRef.current.frames * 1000) / (timestamp - fpsCounterRef.current.lastTime));
+          setFps(calculatedFps);
+          fpsCounterRef.current = { frames: 0, lastTime: timestamp };
+        }
+
+        // Throttle decoding to ~15 scans/sec (every 65ms)
+        if (timestamp - lastScanTime > 65) {
+          lastScanTime = timestamp;
+          setFramesCount((c) => c + 1);
+
+          // 1. Try Native BarcodeDetector (Android Chrome & modern browsers)
+          if (nativeDetector) {
+            try {
+              const barcodes = await nativeDetector.detect(video);
+              if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+                addLog('SCAN', 'success', `BarcodeDetector decoded code: "${barcodes[0].rawValue}" (${barcodes[0].format})`);
+                handleCodeFound(barcodes[0].rawValue);
+                return;
+              }
+            } catch (detectorErr) {
+              // Fallback to jsQR on frame error
+            }
+          }
+
+          // 2. jsQR Fallback (Works on 100% of iPhones & Mobile WebKit)
+          if (ctx) {
+            try {
+              const scanWidth = Math.min(640, video.videoWidth);
+              const scanHeight = Math.min(480, Math.round((video.videoHeight * scanWidth) / video.videoWidth));
+
+              if (canvas.width !== scanWidth || canvas.height !== scanHeight) {
+                canvas.width = scanWidth;
+                canvas.height = scanHeight;
+              }
+
+              ctx.drawImage(video, 0, 0, scanWidth, scanHeight);
+              const imgData = ctx.getImageData(0, 0, scanWidth, scanHeight);
+
+              const qr = jsQR(imgData.data, imgData.width, imgData.height, {
+                inversionAttempts: 'attemptBoth',
+              });
+
+              if (qr && qr.data) {
+                addLog('SCAN', 'success', `jsQR decoded code: "${qr.data}"`);
+                handleCodeFound(qr.data);
+                return;
+              }
+            } catch (canvasErr: any) {
+              addLog('ENGINE', 'warn', `Canvas frame decode error: ${canvasErr.message}`);
+            }
+          }
+        }
+      }
+
+      animationFrameRef.current = requestAnimationFrame(detectFrame);
+    };
+
+    animationFrameRef.current = requestAnimationFrame(detectFrame);
+  }, [addLog]);
+
+  // CRITICAL FIX: Bind MediaStream to Video Element safely via useEffect
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    if (mediaStream) {
+      video.srcObject = mediaStream;
+      video.setAttribute('playsinline', 'true');
+      video.setAttribute('webkit-playsinline', 'true');
+      (video as any).playsInline = true;
+      video.muted = true;
+      video.autoplay = true;
+
+      video.play()
+        .then(() => {
+          addLog('CAMERA', 'success', 'Video element playback started successfully');
+          startContinuousDetection();
+        })
+        .catch((playErr: any) => {
+          addLog('CAMERA', 'warn', `video.play() caught: ${playErr?.name} - ${playErr?.message}`);
+        });
+    } else {
+      video.srcObject = null;
+    }
+  }, [mediaStream, addLog, startContinuousDetection]);
+
   // Auto-scroll logs
   useEffect(() => {
     if (logContainerRef.current) {
@@ -184,6 +313,7 @@ export default function ScanPage() {
       });
       mediaStreamRef.current = null;
     }
+    setMediaStream(null);
     setIsCameraActive(false);
     setIsTorchOn(false);
     setFps(0);
@@ -269,30 +399,9 @@ export default function ScanPage() {
       }
     }
 
-    // Attach stream to HTML5 Video Element
-    if (videoRef.current) {
-      const video = videoRef.current;
-      video.srcObject = stream;
-
-      // Essential iOS Safari / WebKit attributes
-      video.setAttribute('playsinline', 'true');
-      video.setAttribute('webkit-playsinline', 'true');
-      (video as any).playsInline = true;
-      video.muted = true;
-      video.autoplay = true;
-
-      try {
-        await video.play();
-        addLog('CAMERA', 'success', 'Video element playback started successfully');
-      } catch (playErr: any) {
-        addLog('CAMERA', 'warn', `video.play() caught: ${playErr?.name} - ${playErr?.message}`);
-      }
-    }
-
+    // Assign stream to state which triggers video element binding via useEffect
+    setMediaStream(stream);
     setIsCameraActive(true);
-
-    // Initialize detection loop
-    startContinuousDetection();
   };
 
   // Toggle Torch
@@ -318,110 +427,6 @@ export default function ScanPage() {
     setFacingMode(nextMode);
     addLog('CAMERA', 'info', `Switching camera facing to: ${nextMode}`);
     startCamera(nextMode);
-  };
-
-  // Continuous Frame Processing & QR Decoding Loop
-  const startContinuousDetection = () => {
-    // Check Native BarcodeDetector support
-    const hasNativeDetector = typeof window !== 'undefined' && 'BarcodeDetector' in window;
-    let nativeDetector: any = null;
-
-    if (hasNativeDetector) {
-      try {
-        const BarcodeDetectorClass = (window as any).BarcodeDetector;
-        nativeDetector = new BarcodeDetectorClass({
-          formats: ['qr_code', 'ean_13', 'ean_8', 'code_128', 'code_39', 'upc_a', 'upc_e'],
-        });
-        setActiveEngine('BarcodeDetector');
-        addLog('ENGINE', 'success', 'Engine 1 initialized: Native BarcodeDetector (Hardware Accelerated)');
-      } catch (err: any) {
-        nativeDetector = null;
-        setActiveEngine('jsQR');
-        addLog('ENGINE', 'warn', `Native BarcodeDetector initialization failed: ${err.message}. Defaulting to jsQR.`);
-      }
-    } else {
-      setActiveEngine('jsQR');
-      addLog('ENGINE', 'info', 'Engine 2 initialized: jsQR Canvas Decoder (Universal iOS Safari / WebKit)');
-    }
-
-    if (!canvasRef.current) {
-      canvasRef.current = document.createElement('canvas');
-    }
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-
-    let lastScanTime = 0;
-    fpsCounterRef.current = { frames: 0, lastTime: performance.now() };
-
-    const detectFrame = async (timestamp: number) => {
-      const video = videoRef.current;
-
-      // Handle iOS Safari readyState: readyState >= 2 (HAVE_CURRENT_DATA) is sufficient to read frames
-      if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-        
-        // FPS Meter Calculation
-        fpsCounterRef.current.frames++;
-        if (timestamp - fpsCounterRef.current.lastTime >= 1000) {
-          const calculatedFps = Math.round((fpsCounterRef.current.frames * 1000) / (timestamp - fpsCounterRef.current.lastTime));
-          setFps(calculatedFps);
-          fpsCounterRef.current = { frames: 0, lastTime: timestamp };
-        }
-
-        // Throttle decoding to ~12-15 scans/sec (every 70ms) to preserve CPU and battery
-        if (timestamp - lastScanTime > 70) {
-          lastScanTime = timestamp;
-          setFramesCount((c) => c + 1);
-
-          // 1. Try Native BarcodeDetector
-          if (nativeDetector) {
-            try {
-              const barcodes = await nativeDetector.detect(video);
-              if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
-                addLog('SCAN', 'success', `BarcodeDetector decoded code: "${barcodes[0].rawValue}" (${barcodes[0].format})`);
-                handleCodeFound(barcodes[0].rawValue);
-                return;
-              }
-            } catch (detectorErr) {
-              // Fallback to jsQR on frame error
-            }
-          }
-
-          // 2. jsQR Fallback (Works on 100% of iPhones & Mobile WebKit)
-          if (ctx) {
-            try {
-              // Scale down large frames (max 640px) for high-speed analysis
-              const scanWidth = Math.min(640, video.videoWidth);
-              const scanHeight = Math.min(480, Math.round((video.videoHeight * scanWidth) / video.videoWidth));
-
-              if (canvas.width !== scanWidth || canvas.height !== scanHeight) {
-                canvas.width = scanWidth;
-                canvas.height = scanHeight;
-              }
-
-              ctx.drawImage(video, 0, 0, scanWidth, scanHeight);
-              const imgData = ctx.getImageData(0, 0, scanWidth, scanHeight);
-
-              // Use attemptBoth to read high-contrast, low-contrast, and inverted fabric tags
-              const qr = jsQR(imgData.data, imgData.width, imgData.height, {
-                inversionAttempts: 'attemptBoth',
-              });
-
-              if (qr && qr.data) {
-                addLog('SCAN', 'success', `jsQR decoded code: "${qr.data}" at location (${qr.location.topLeftCorner.x}, ${qr.location.topLeftCorner.y})`);
-                handleCodeFound(qr.data);
-                return;
-              }
-            } catch (canvasErr: any) {
-              addLog('ENGINE', 'warn', `Canvas frame decode error: ${canvasErr.message}`);
-            }
-          }
-        }
-      }
-
-      animationFrameRef.current = requestAnimationFrame(detectFrame);
-    };
-
-    animationFrameRef.current = requestAnimationFrame(detectFrame);
   };
 
   // Handle successful QR detection
@@ -616,39 +621,47 @@ export default function ScanPage() {
         {/* OPTICAL VIEWFINDER VIEWPORT */}
         <div className="relative rounded-2xl overflow-hidden bg-stone-950 aspect-4/3 sm:aspect-16/10 flex flex-col items-center justify-center text-white border border-stone-800 shadow-inner">
           
-          {/* Active Live Video Stream */}
+          {/* THE VIDEO ELEMENT IS PERMANENTLY IN THE DOM (Never unmounted) */}
+          <video
+            ref={videoRef}
+            playsInline
+            autoPlay
+            muted
+            onLoadedMetadata={() => {
+              const v = videoRef.current;
+              addLog('CAMERA', 'success', `Video metadata loaded: ${v?.videoWidth}x${v?.videoHeight}`);
+            }}
+            onPlay={() => {
+              addLog('CAMERA', 'info', 'Video onPlay event fired');
+            }}
+            className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
+              isCameraActive ? 'opacity-100 z-0' : 'opacity-0 pointer-events-none -z-10'
+            }`}
+          />
+
+          {/* Active Live Video HUD Overlay */}
           {isCameraActive && (
-            <div className="absolute inset-0 w-full h-full flex items-center justify-center">
-              <video
-                ref={videoRef}
-                playsInline
-                autoPlay
-                muted
-                className="w-full h-full object-cover"
-              />
-
+            <div className="absolute inset-0 z-10 pointer-events-none flex flex-col items-center justify-center">
               {/* ILLUMINATED TARGETING RETICLE */}
-              <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                <div className="relative w-60 h-60 sm:w-72 sm:h-72">
-                  {/* Corner Brackets */}
-                  <div className="absolute top-0 left-0 w-8 h-8 border-t-4 border-l-4 border-amber-400 rounded-tl-xl shadow-[0_0_8px_#f59e0b]" />
-                  <div className="absolute top-0 right-0 w-8 h-8 border-t-4 border-r-4 border-amber-400 rounded-tr-xl shadow-[0_0_8px_#f59e0b]" />
-                  <div className="absolute bottom-0 left-0 w-8 h-8 border-b-4 border-l-4 border-amber-400 rounded-bl-xl shadow-[0_0_8px_#f59e0b]" />
-                  <div className="absolute bottom-0 right-0 w-8 h-8 border-b-4 border-r-4 border-amber-400 rounded-br-xl shadow-[0_0_8px_#f59e0b]" />
+              <div className="relative w-60 h-60 sm:w-72 sm:h-72">
+                {/* Corner Brackets */}
+                <div className="absolute top-0 left-0 w-8 h-8 border-t-4 border-l-4 border-amber-400 rounded-tl-xl shadow-[0_0_8px_#f59e0b]" />
+                <div className="absolute top-0 right-0 w-8 h-8 border-t-4 border-r-4 border-amber-400 rounded-tr-xl shadow-[0_0_8px_#f59e0b]" />
+                <div className="absolute bottom-0 left-0 w-8 h-8 border-b-4 border-l-4 border-amber-400 rounded-bl-xl shadow-[0_0_8px_#f59e0b]" />
+                <div className="absolute bottom-0 right-0 w-8 h-8 border-b-4 border-r-4 border-amber-400 rounded-br-xl shadow-[0_0_8px_#f59e0b]" />
 
-                  {/* Sweeping Laser Beam */}
-                  <div className="absolute inset-x-2 top-0 h-1 bg-gradient-to-r from-transparent via-amber-400 to-transparent shadow-[0_0_15px_#f59e0b] animate-[bounce_2s_infinite]" />
+                {/* Sweeping Laser Beam */}
+                <div className="absolute inset-x-2 top-0 h-1 bg-gradient-to-r from-transparent via-amber-400 to-transparent shadow-[0_0_15px_#f59e0b] animate-[bounce_2s_infinite]" />
 
-                  {/* Center Target Indicator */}
-                  <div className="absolute inset-0 flex items-center justify-center opacity-30">
-                    <QrCode className="w-20 h-20 text-amber-300/40" />
-                  </div>
+                {/* Center Target Indicator */}
+                <div className="absolute inset-0 flex items-center justify-center opacity-30">
+                  <QrCode className="w-20 h-20 text-amber-300/40" />
                 </div>
-
-                <p className="mt-3 px-3 py-1 rounded-full bg-stone-900/80 backdrop-blur-md text-amber-200 text-[11px] font-semibold border border-amber-500/30">
-                  Align QR Code within the frame
-                </p>
               </div>
+
+              <p className="mt-3 px-3 py-1 rounded-full bg-stone-900/80 backdrop-blur-md text-amber-200 text-[11px] font-semibold border border-amber-500/30">
+                Align QR Code within the frame
+              </p>
 
               {/* Top Bar inside Viewfinder */}
               <div className="absolute top-3 inset-x-3 flex items-center justify-between pointer-events-auto">
@@ -728,7 +741,7 @@ export default function ScanPage() {
 
           {/* Processing / Result Indicator */}
           {isProcessing ? (
-            <div className="relative z-10 text-center space-y-4 p-6">
+            <div className="relative z-20 text-center space-y-4 p-6 bg-stone-950/90 rounded-2xl">
               <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full border-4 border-amber-400 border-t-transparent animate-spin mx-auto shadow-lg" />
               <div className="space-y-1">
                 <span className="inline-block px-3 py-0.5 rounded-full bg-amber-400 text-stone-950 text-xs font-bold shadow-xs">
@@ -741,7 +754,7 @@ export default function ScanPage() {
               </div>
             </div>
           ) : !isCameraActive && (
-            <div className="relative z-10 text-center space-y-4 max-w-md p-5 sm:p-6">
+            <div className="relative z-20 text-center space-y-4 max-w-md p-5 sm:p-6">
               <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center mx-auto text-amber-400 shadow-md">
                 <Camera className="w-7 h-7 sm:w-8 sm:h-8" />
               </div>
