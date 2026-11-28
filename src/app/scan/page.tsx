@@ -30,7 +30,8 @@ import {
   Info,
   HelpCircle,
   Sliders,
-  ShieldCheck
+  ShieldCheck,
+  SwitchCamera
 } from 'lucide-react';
 import Link from 'next/link';
 
@@ -59,6 +60,10 @@ export default function ScanPage() {
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [activeEngine, setActiveEngine] = useState<'BarcodeDetector' | 'jsQR' | 'Initializing'>('Initializing');
 
+  // Multi-Camera Enumeration & Flipping
+  const [availableCameras, setAvailableCameras] = useState<MediaDeviceInfo[]>([]);
+  const [currentCameraIndex, setCurrentCameraIndex] = useState(0);
+
   // Live Diagnostics & Metrics
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -69,7 +74,8 @@ export default function ScanPage() {
   const [permissionState, setPermissionState] = useState<string>('unknown');
 
   const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -136,6 +142,19 @@ export default function ScanPage() {
     }
   }, [soundEnabled, addLog]);
 
+  // Enumerate All Physical Cameras on Device
+  const refreshCameraDevices = useCallback(async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cameras = devices.filter((d) => d.kind === 'videoinput');
+      setAvailableCameras(cameras);
+      addLog('CAMERA', 'info', `Identified ${cameras.length} camera(s) on device: ${cameras.map((c, i) => `[#${i + 1}: ${c.label || 'Camera'}]`).join(', ')}`);
+    } catch (err: any) {
+      addLog('CAMERA', 'warn', `Could not enumerate cameras: ${err.message}`);
+    }
+  }, [addLog]);
+
   // Initial Hardware Environment Audit
   useEffect(() => {
     addLog('SYSTEM', 'info', `Environment check: HTTPS=${window.location.protocol === 'https:'}, UserAgent=${navigator.userAgent}`);
@@ -178,7 +197,7 @@ export default function ScanPage() {
           formats: ['qr_code', 'ean_13', 'ean_8', 'code_128', 'code_39', 'upc_a', 'upc_e'],
         });
         setActiveEngine('BarcodeDetector');
-        addLog('ENGINE', 'success', 'Engine 1 initialized: Native BarcodeDetector (Hardware Accelerated)');
+        addLog('ENGINE', 'success', 'Engine 1 active: Native BarcodeDetector (Hardware Accelerated)');
       } catch (err: any) {
         nativeDetector = null;
         setActiveEngine('jsQR');
@@ -186,14 +205,14 @@ export default function ScanPage() {
       }
     } else {
       setActiveEngine('jsQR');
-      addLog('ENGINE', 'info', 'Engine 2 initialized: jsQR Canvas Decoder (Universal iOS Safari / WebKit)');
+      addLog('ENGINE', 'info', 'Engine 2 active: jsQR Canvas Decoder (Universal WebKit / Android)');
     }
 
-    if (!canvasRef.current) {
-      canvasRef.current = document.createElement('canvas');
+    if (!offscreenCanvasRef.current) {
+      offscreenCanvasRef.current = document.createElement('canvas');
     }
-    const canvas = canvasRef.current;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const offscreenCanvas = offscreenCanvasRef.current;
+    const offscreenCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
 
     let lastScanTime = 0;
     fpsCounterRef.current = { frames: 0, lastTime: performance.now() };
@@ -204,6 +223,20 @@ export default function ScanPage() {
       // Ensure video is actively playing frames
       if (video && !video.paused && !video.ended && video.videoWidth > 0 && video.videoHeight > 0) {
         
+        // 1. HARDWARE MIRROR: Paint live frame onto display canvas
+        // This guarantees that the user ALWAYS sees the camera feed, even if Android's GPU blanks the <video> tag
+        const displayCanvas = displayCanvasRef.current;
+        if (displayCanvas) {
+          if (displayCanvas.width !== video.videoWidth || displayCanvas.height !== video.videoHeight) {
+            displayCanvas.width = video.videoWidth;
+            displayCanvas.height = video.videoHeight;
+          }
+          const displayCtx = displayCanvas.getContext('2d');
+          if (displayCtx) {
+            displayCtx.drawImage(video, 0, 0, displayCanvas.width, displayCanvas.height);
+          }
+        }
+
         // FPS Meter Calculation
         fpsCounterRef.current.frames++;
         if (timestamp - fpsCounterRef.current.lastTime >= 1000) {
@@ -212,12 +245,12 @@ export default function ScanPage() {
           fpsCounterRef.current = { frames: 0, lastTime: timestamp };
         }
 
-        // Throttle decoding to ~15 scans/sec (every 65ms)
+        // Throttle decoding to ~15 scans/sec (every 65ms) to preserve CPU and battery
         if (timestamp - lastScanTime > 65) {
           lastScanTime = timestamp;
           setFramesCount((c) => c + 1);
 
-          // 1. Try Native BarcodeDetector (Android Chrome & modern browsers)
+          // 2A. Try Native BarcodeDetector (Android Chrome)
           if (nativeDetector) {
             try {
               const barcodes = await nativeDetector.detect(video);
@@ -227,23 +260,23 @@ export default function ScanPage() {
                 return;
               }
             } catch (detectorErr) {
-              // Fallback to jsQR on frame error
+              // Fallback to jsQR
             }
           }
 
-          // 2. jsQR Fallback (Works on 100% of iPhones & Mobile WebKit)
-          if (ctx) {
+          // 2B. jsQR Fallback (Works on 100% of iPhones & WebKit)
+          if (offscreenCtx) {
             try {
-              const scanWidth = Math.min(640, video.videoWidth);
-              const scanHeight = Math.min(480, Math.round((video.videoHeight * scanWidth) / video.videoWidth));
+              const scanWidth = Math.max(1, Math.floor(Math.min(640, video.videoWidth)));
+              const scanHeight = Math.max(1, Math.floor(Math.min(480, (video.videoHeight * scanWidth) / video.videoWidth)));
 
-              if (canvas.width !== scanWidth || canvas.height !== scanHeight) {
-                canvas.width = scanWidth;
-                canvas.height = scanHeight;
+              if (offscreenCanvas.width !== scanWidth || offscreenCanvas.height !== scanHeight) {
+                offscreenCanvas.width = scanWidth;
+                offscreenCanvas.height = scanHeight;
               }
 
-              ctx.drawImage(video, 0, 0, scanWidth, scanHeight);
-              const imgData = ctx.getImageData(0, 0, scanWidth, scanHeight);
+              offscreenCtx.drawImage(video, 0, 0, scanWidth, scanHeight);
+              const imgData = offscreenCtx.getImageData(0, 0, scanWidth, scanHeight);
 
               const qr = jsQR(imgData.data, imgData.width, imgData.height, {
                 inversionAttempts: 'attemptBoth',
@@ -267,7 +300,7 @@ export default function ScanPage() {
     animationFrameRef.current = requestAnimationFrame(detectFrame);
   }, [addLog]);
 
-  // CRITICAL FIX: Bind MediaStream to Video Element safely via useEffect
+  // Bind MediaStream to Video Element safely via useEffect
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -319,7 +352,65 @@ export default function ScanPage() {
     setFps(0);
   };
 
-  // Bulletproof Multi-Tier Camera Starter
+  // Process & Attach Acquired MediaStream
+  const handleStreamAcquired = (stream: MediaStream) => {
+    mediaStreamRef.current = stream;
+
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) {
+      const settings = videoTrack.getSettings ? videoTrack.getSettings() : {};
+      const label = videoTrack.label || 'Standard Camera';
+      setCameraResolution(`${settings.width || '?'}x${settings.height || '?'} (${label})`);
+      addLog('CAMERA', 'info', `Active video track: ${label} [${settings.width}x${settings.height}]`);
+
+      // Torch support check
+      if (videoTrack.getCapabilities) {
+        const caps = (videoTrack.getCapabilities() as any) || {};
+        const hasTorch = Boolean(caps.torch);
+        setTorchSupported(hasTorch);
+        addLog('CAMERA', 'info', `Hardware torch supported: ${hasTorch}`);
+      }
+    }
+
+    setMediaStream(stream);
+    setIsCameraActive(true);
+
+    // Refresh devices now that permission is granted
+    refreshCameraDevices();
+  };
+
+  // Start Camera by Device ID
+  const startCameraWithDeviceId = async (deviceId: string) => {
+    setCameraError(null);
+    setDetectedResult(null);
+    stopCamera();
+
+    addLog('CAMERA', 'info', `Requesting specific deviceId: ${deviceId}`);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          deviceId: { exact: deviceId },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      });
+      handleStreamAcquired(stream);
+    } catch (err: any) {
+      addLog('CAMERA', 'warn', `Exact deviceId request failed: ${err.message}. Retrying with ideal...`);
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { deviceId: { ideal: deviceId } },
+        });
+        handleStreamAcquired(stream);
+      } catch (err2: any) {
+        addLog('CAMERA', 'error', `Camera switch failed: ${err2.message}`);
+        setCameraError('Unable to switch camera. Please try another camera.');
+      }
+    }
+  };
+
+  // Multi-Tier Camera Starter (by Mode)
   const startCamera = async (mode: 'environment' | 'user' = facingMode, isAutoStart = false) => {
     setCameraError(null);
     setDetectedResult(null);
@@ -334,7 +425,6 @@ export default function ScanPage() {
       return;
     }
 
-    // Constraint configurations: Progressive Fallback (Tier 1 -> Tier 2 -> Tier 3)
     const constraintTiers: MediaStreamConstraints[] = [
       {
         video: {
@@ -380,31 +470,10 @@ export default function ScanPage() {
       return;
     }
 
-    mediaStreamRef.current = stream;
-
-    // Inspect video track & capabilities
-    const videoTrack = stream.getVideoTracks()[0];
-    if (videoTrack) {
-      const settings = videoTrack.getSettings ? videoTrack.getSettings() : {};
-      const label = videoTrack.label || 'Standard Camera';
-      setCameraResolution(`${settings.width || '?'}x${settings.height || '?'} (${label})`);
-      addLog('CAMERA', 'info', `Active video track: ${label} [${settings.width}x${settings.height}]`);
-
-      // Torch support check
-      if (videoTrack.getCapabilities) {
-        const caps = (videoTrack.getCapabilities() as any) || {};
-        const hasTorch = Boolean(caps.torch);
-        setTorchSupported(hasTorch);
-        addLog('CAMERA', 'info', `Hardware torch supported: ${hasTorch}`);
-      }
-    }
-
-    // Assign stream to state which triggers video element binding via useEffect
-    setMediaStream(stream);
-    setIsCameraActive(true);
+    handleStreamAcquired(stream);
   };
 
-  // Toggle Torch
+  // Toggle Torch Flashlight
   const toggleTorch = async () => {
     if (!mediaStreamRef.current) return;
     const track = mediaStreamRef.current.getVideoTracks()[0];
@@ -421,12 +490,20 @@ export default function ScanPage() {
     }
   };
 
-  // Switch Camera
-  const toggleCameraFacing = () => {
-    const nextMode = facingMode === 'environment' ? 'user' : 'environment';
-    setFacingMode(nextMode);
-    addLog('CAMERA', 'info', `Switching camera facing to: ${nextMode}`);
-    startCamera(nextMode);
+  // Cycle Through ALL Available Front & Back Cameras
+  const toggleCameraFacing = async () => {
+    if (availableCameras.length > 1) {
+      const nextIndex = (currentCameraIndex + 1) % availableCameras.length;
+      setCurrentCameraIndex(nextIndex);
+      const targetDevice = availableCameras[nextIndex];
+      addLog('CAMERA', 'info', `Cycling to camera ${nextIndex + 1} of ${availableCameras.length}: ${targetDevice.label || 'Camera'}`);
+      await startCameraWithDeviceId(targetDevice.deviceId);
+    } else {
+      const nextMode = facingMode === 'environment' ? 'user' : 'environment';
+      setFacingMode(nextMode);
+      addLog('CAMERA', 'info', `Switching camera facingMode to: ${nextMode}`);
+      await startCamera(nextMode, false);
+    }
   };
 
   // Handle successful QR detection
@@ -563,6 +640,8 @@ export default function ScanPage() {
       `Active Engine: ${activeEngine}`,
       `Camera Active: ${isCameraActive}`,
       `Camera Resolution: ${cameraResolution}`,
+      `Available Cameras: ${availableCameras.length} (${availableCameras.map((c, i) => `#${i + 1}:${c.label || 'Cam'}`).join(', ')})`,
+      `Current Camera Index: ${currentCameraIndex}`,
       `Current FPS: ${fps}`,
       `Total Frames Processed: ${framesCount}`,
       `Sound Enabled: ${soundEnabled}`,
@@ -619,14 +698,25 @@ export default function ScanPage() {
       <div className="bg-white rounded-3xl border-2 border-amber-200/80 shadow-xl p-3.5 sm:p-6 space-y-5">
         
         {/* OPTICAL VIEWFINDER VIEWPORT */}
-        <div className="relative rounded-2xl overflow-hidden bg-stone-950 aspect-4/3 sm:aspect-16/10 flex flex-col items-center justify-center text-white border border-stone-800 shadow-inner">
+        <div className="relative rounded-2xl overflow-hidden bg-black aspect-4/3 sm:aspect-16/10 flex items-center justify-center text-white border border-stone-800 shadow-inner min-h-[280px]">
           
-          {/* THE VIDEO ELEMENT IS PERMANENTLY IN THE DOM (Never unmounted) */}
+          {/* LAYER 1: Hardware Video Element */}
           <video
             ref={videoRef}
             playsInline
             autoPlay
             muted
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
+              display: isCameraActive ? 'block' : 'none',
+              zIndex: 1,
+              transform: 'translateZ(0)',
+              WebkitTransform: 'translateZ(0)',
+            }}
             onLoadedMetadata={() => {
               const v = videoRef.current;
               addLog('CAMERA', 'success', `Video metadata loaded: ${v?.videoWidth}x${v?.videoHeight}`);
@@ -634,12 +724,27 @@ export default function ScanPage() {
             onPlay={() => {
               addLog('CAMERA', 'info', 'Video onPlay event fired');
             }}
-            className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
-              isCameraActive ? 'opacity-100 z-0' : 'opacity-0 pointer-events-none -z-10'
-            }`}
           />
 
-          {/* Active Live Video HUD Overlay */}
+          {/* LAYER 2: Live Hardware Canvas Mirror */}
+          {/* Guaranteed to be 100% visible on Android Chrome & Safari even if OS compositor blanks video */}
+          <canvas
+            ref={displayCanvasRef}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
+              display: isCameraActive ? 'block' : 'none',
+              zIndex: 2,
+              pointerEvents: 'none',
+              transform: 'translateZ(0)',
+              WebkitTransform: 'translateZ(0)',
+            }}
+          />
+
+          {/* LAYER 3: Active Live Video HUD Overlay */}
           {isCameraActive && (
             <div className="absolute inset-0 z-10 pointer-events-none flex flex-col items-center justify-center">
               {/* ILLUMINATED TARGETING RETICLE */}
@@ -681,7 +786,7 @@ export default function ScanPage() {
               </div>
 
               {/* IN-CAMERA TOOLBAR CONTROLS */}
-              <div className="absolute bottom-3 inset-x-4 flex items-center justify-center gap-2.5 sm:gap-3 pointer-events-auto">
+              <div className="absolute bottom-3 inset-x-4 flex items-center justify-center gap-2 sm:gap-3 pointer-events-auto">
                 {/* Torch Toggle */}
                 {torchSupported && (
                   <button
@@ -699,15 +804,17 @@ export default function ScanPage() {
                   </button>
                 )}
 
-                {/* Switch Camera (Front/Back) */}
+                {/* Switch Camera (Cycles All Available Cameras) */}
                 <button
                   type="button"
                   onClick={toggleCameraFacing}
-                  className="p-2.5 rounded-full bg-stone-900/80 hover:bg-stone-800 text-stone-200 border border-stone-700 backdrop-blur-md transition flex items-center gap-1.5 shadow-md"
-                  title="Flip Camera"
+                  className="p-2.5 rounded-full bg-stone-900/85 hover:bg-stone-800 text-amber-300 border border-amber-500/40 backdrop-blur-md transition flex items-center gap-1.5 shadow-md active:scale-95"
+                  title="Switch between front and back cameras"
                 >
-                  <RefreshCw className="w-4 h-4" />
-                  <span className="text-[10px] hidden sm:inline">Flip</span>
+                  <SwitchCamera className="w-4 h-4" />
+                  <span className="text-[10px] font-bold">
+                    {availableCameras.length > 1 ? `Cam ${currentCameraIndex + 1}/${availableCameras.length}` : 'Flip'}
+                  </span>
                 </button>
 
                 {/* Sound Toggle */}
@@ -739,9 +846,9 @@ export default function ScanPage() {
             </div>
           )}
 
-          {/* Processing / Result Indicator */}
+          {/* LAYER 4: Processing / Result Indicator */}
           {isProcessing ? (
-            <div className="relative z-20 text-center space-y-4 p-6 bg-stone-950/90 rounded-2xl">
+            <div className="relative z-30 text-center space-y-4 p-6 bg-stone-950/90 rounded-2xl">
               <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full border-4 border-amber-400 border-t-transparent animate-spin mx-auto shadow-lg" />
               <div className="space-y-1">
                 <span className="inline-block px-3 py-0.5 rounded-full bg-amber-400 text-stone-950 text-xs font-bold shadow-xs">
@@ -754,7 +861,7 @@ export default function ScanPage() {
               </div>
             </div>
           ) : !isCameraActive && (
-            <div className="relative z-20 text-center space-y-4 max-w-md p-5 sm:p-6">
+            <div className="relative z-30 text-center space-y-4 max-w-md p-5 sm:p-6">
               <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center mx-auto text-amber-400 shadow-md">
                 <Camera className="w-7 h-7 sm:w-8 sm:h-8" />
               </div>
@@ -788,6 +895,35 @@ export default function ScanPage() {
             </div>
           )}
         </div>
+
+        {/* Camera Switcher Dropdown (If device has multiple cameras) */}
+        {availableCameras.length > 1 && isCameraActive && (
+          <div className="flex items-center justify-between text-xs bg-stone-50 p-2.5 rounded-xl border border-stone-200">
+            <span className="text-stone-600 font-medium flex items-center gap-1.5">
+              <SwitchCamera className="w-3.5 h-3.5 text-amber-800" />
+              <span>Switch Hardware Camera:</span>
+            </span>
+            <div className="flex gap-1.5 overflow-x-auto">
+              {availableCameras.map((cam, idx) => (
+                <button
+                  key={cam.deviceId || idx}
+                  type="button"
+                  onClick={() => {
+                    setCurrentCameraIndex(idx);
+                    startCameraWithDeviceId(cam.deviceId);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                    currentCameraIndex === idx
+                      ? 'bg-amber-800 text-white shadow-xs'
+                      : 'bg-white text-stone-700 border border-stone-200 hover:bg-stone-100'
+                  }`}
+                >
+                  {cam.label ? (cam.label.includes('front') ? '🤳 Front' : `📷 Cam ${idx + 1}`) : `Camera ${idx + 1}`}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Error Notification */}
         {cameraError && (
