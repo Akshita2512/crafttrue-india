@@ -72,6 +72,7 @@ export default function VerificationPage() {
     (decodedId.toUpperCase().includes('SANGANER') ? DEMO_PRODUCTS[1] : undefined);
 
   // Survey State
+  const [showSurvey, setShowSurvey] = useState(false);
   const [surveySubmitted, setSurveySubmitted] = useState(false);
   const [understandingScore, setUnderstandingScore] = useState(5);
   const [trustScore, setTrustScore] = useState(5);
@@ -106,39 +107,34 @@ export default function VerificationPage() {
   };
 
   // =========================================================================
-  // VIEW: SCANNED DIRECT ARTISAN UPI PAYMENT QR CODE
+  // VIEW: SCANNED MASTER ARTISAN PROFILE & STUDIO COMMISSION INQUIRY
   // =========================================================================
-  const isUpi = decodedId.startsWith('upi://') || decodedId.toLowerCase().includes('@upi');
-  if (isUpi) {
-    let merchantName = 'Master Artisan Direct Account';
-    let vpa = decodedId;
-    let tid = '';
+  const isUpiOrArtisan = decodedId.startsWith('upi://') || decodedId.toLowerCase().includes('@upi') || decodedId.toLowerCase().includes('artisan');
+  if (isUpiOrArtisan) {
+    let merchantName = "Master Lalchand 'Chippa' Derawala";
+    let tid = 'BAGRU-GI-183';
     try {
-      const matchPa = decodedId.match(/pa=([^&]+)/);
       const matchPn = decodedId.match(/pn=([^&]+)/);
       const matchTid = decodedId.match(/tid=([^&]+)/);
-      if (matchPa) vpa = decodeURIComponent(matchPa[1]);
       if (matchPn) merchantName = decodeURIComponent(matchPn[1]);
       if (matchTid) tid = decodeURIComponent(matchTid[1]);
-    } catch {
-      // ignore
-    }
+    } catch {}
 
     return (
-      <div className="max-w-4xl mx-auto px-4 py-10 space-y-8">
-        <Link href="/scan" className="inline-flex items-center gap-1.5 text-xs text-stone-600 hover:text-stone-900 font-semibold">
+      <div className="max-w-4xl mx-auto px-4 py-8 space-y-6">
+        <Link href="/scan" className="inline-flex items-center gap-1.5 text-xs text-stone-600 hover:text-stone-900 font-semibold min-h-[44px]">
           <ArrowLeft className="w-4 h-4" />
           <span>Back to Scanner</span>
         </Link>
 
-        <div className="bg-white rounded-3xl border-2 border-cyan-300 shadow-xl p-6 sm:p-8 space-y-6">
+        <div className="bg-white rounded-3xl border border-amber-200/90 shadow-xl p-6 sm:p-8 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-cyan-100 text-cyan-900 text-xs font-bold border border-cyan-300">
-              <Sparkles className="w-3.5 h-3.5 text-cyan-700" />
-              <span>Direct Artisan UPI Payment Verified • सीधा कारीगर खाता</span>
+            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-amber-100 text-amber-900 text-xs font-bold border border-amber-300">
+              <Sparkles className="w-3.5 h-3.5 text-amber-800" />
+              <span>Certified Master Artisan Studio • प्रमाणित कारीगर कार्यशाला</span>
             </div>
             <span className="text-xs font-mono font-bold text-stone-600 bg-stone-100 px-3 py-1 rounded-full border">
-              VPA: {vpa}
+              Cluster Ref: {tid}
             </span>
           </div>
 
@@ -147,55 +143,75 @@ export default function VerificationPage() {
               {merchantName}
             </h1>
             <p className="text-xs sm:text-sm text-stone-600 leading-relaxed">
-              This is a verified direct-to-artisan UPI payment QR code linked to a registered Chhipa hand-block artisan workshop in Rajasthan. Scanning enables 100% direct fair payment without middleman commission deductions.
+              National Award Winner (1999) &amp; Traditional Chhipa Community Heritage Holder. Master of authentic Dabu mud-resist and vegetable dye hand-block printing in Laxmi Nath Chowk, Bagru.
             </p>
           </div>
 
-          <div className="p-5 rounded-2xl bg-cyan-50/60 border border-cyan-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <span className="text-[10px] uppercase font-bold tracking-wider text-cyan-800">Verified UPI Address</span>
-              <p className="font-mono text-sm font-bold text-cyan-950 select-all">{vpa}</p>
-              {tid && <p className="text-[11px] text-stone-500 font-mono">Workshop Reference: {tid}</p>}
+          <div className="p-5 rounded-2xl bg-amber-50/70 border border-amber-200 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs uppercase font-bold tracking-wider text-amber-900">Direct Craft Commission &amp; Inquiries</span>
+              <span className="text-xs text-amber-800 font-medium">Fair Trade • Zero Intermediaries</span>
             </div>
+            <p className="text-xs text-stone-600">
+              Inquire directly with this master artisan for custom yardage, boutique orders, or natural dye authenticity queries.
+            </p>
             <a
-              href={decodedId.startsWith('upi://') ? decodedId : `upi://pay?pa=${vpa}&pn=${encodeURIComponent(merchantName)}`}
-              className="px-6 py-3 rounded-xl bg-cyan-700 hover:bg-cyan-800 active:scale-95 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-md transition shrink-0 w-full sm:w-auto"
+              href={`https://wa.me/919829000000?text=${encodeURIComponent(`Hello Master ${merchantName}, I scanned your official CraftTrue GI tag and would like to inquire about authentic handloom textiles.`)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-6 py-3 rounded-xl bg-amber-800 hover:bg-amber-900 active:scale-95 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-sm transition w-full sm:w-auto min-h-[44px]"
             >
-              <span>Pay Master Artisan Directly via UPI (Zero Commission)</span>
-              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Inquire via WhatsApp for Custom Handloom Weaves</span>
+              <ExternalLink className="w-3.5 h-3.5 text-amber-200" />
             </a>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
             <Link
               href="/artisans"
-              className="p-4 rounded-xl border border-stone-200 bg-stone-50 hover:bg-amber-50 hover:border-amber-300 transition space-y-1 group"
+              className="p-4 rounded-xl border border-stone-200 bg-stone-50 hover:bg-amber-50 hover:border-amber-300 transition space-y-1 group min-h-[44px]"
             >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-stone-900 group-hover:text-amber-900 flex items-center gap-1.5">
                   <Award className="w-3.5 h-3.5 text-amber-700" />
-                  <span>Verify Artisan Pehchan &amp; GI Registration</span>
+                  <span>Verify Artisan Pehchan</span>
                 </span>
                 <ArrowRight className="w-3.5 h-3.5 text-stone-400 group-hover:text-amber-700" />
               </div>
               <p className="text-[11px] text-stone-500">
-                Check government Pehchan ID card and Ministry of Textiles authorized user certificate.
+                Check government Pehchan ID card and GI user certificate.
+              </p>
+            </Link>
+
+            <Link
+              href="/products"
+              className="p-4 rounded-xl border border-stone-200 bg-stone-50 hover:bg-amber-50 hover:border-amber-300 transition space-y-1 group min-h-[44px]"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-stone-900 group-hover:text-amber-900 flex items-center gap-1.5">
+                  <BookOpenCheck className="w-3.5 h-3.5 text-amber-700" />
+                  <span>Certified Handloom Catalog</span>
+                </span>
+                <ArrowRight className="w-3.5 h-3.5 text-stone-400 group-hover:text-amber-700" />
+              </div>
+              <p className="text-[11px] text-stone-500">
+                Explore hand-block printed dupattas, sarees, and yardage.
               </p>
             </Link>
 
             <Link
               href="/authenticity-guide"
-              className="p-4 rounded-xl border border-stone-200 bg-stone-50 hover:bg-amber-50 hover:border-amber-300 transition space-y-1 group"
+              className="p-4 rounded-xl border border-stone-200 bg-stone-50 hover:bg-amber-50 hover:border-amber-300 transition space-y-1 group min-h-[44px]"
             >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-stone-900 group-hover:text-amber-900 flex items-center gap-1.5">
                   <BookOpenCheck className="w-3.5 h-3.5 text-amber-700" />
-                  <span>Perform In-Hand Fabric Field Test</span>
+                  <span>Fabric Field Test</span>
                 </span>
                 <ArrowRight className="w-3.5 h-3.5 text-stone-400 group-hover:text-amber-700" />
               </div>
               <p className="text-[11px] text-stone-500">
-                Verify reverse strike-through, natural indigo smell, and mud-resist block alignment.
+                Verify reverse strike-through, natural indigo smell, and alignment.
               </p>
             </Link>
           </div>
